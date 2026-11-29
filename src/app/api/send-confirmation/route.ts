@@ -1,9 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getEmailTransporter, sendEmail, FROM_SALON } from '@/lib/email';
+import { verifyAdminPermission } from '@/lib/firebaseAdmin';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
+  // 1. Authenticate and authorize admin caller with granular permission & token revocation check
+  try {
+    await verifyAdminPermission(req, 'send:confirmation', true);
+  } catch (authError: any) {
+    return NextResponse.json(
+      {
+        error: authError.message || 'Admin authentication required to dispatch confirmation email.',
+        code: authError.code || 'UNAUTHORIZED',
+      },
+      { status: authError.status || 401 }
+    );
+  }
+
   try {
     const { userName, userEmail, serviceName, date, time, category } = await req.json();
     console.log('Confirmation request received for:', userEmail);

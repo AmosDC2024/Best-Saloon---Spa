@@ -188,7 +188,7 @@ export async function POST(req: NextRequest) {
   }
 
   // 8. Initialize transaction with Paystack API
-  const appUrl = process.env.APP_URL || 'https://bestcreativehub.com';
+  const appUrl = (process.env.APP_URL || 'https://best-saloon.netlify.app').replace(/\/+$/, '');
   const callbackUrl = `${appUrl}/salon?booking_status=verifying&reference=${reference}`;
 
   const paystackPayload = {

@@ -2,6 +2,14 @@ import { initializeApp, getApps, cert, type App } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { getAuth, type Auth, type DecodedIdToken } from 'firebase-admin/auth';
 import type { NextRequest } from 'next/server';
+import {
+  type AdminRole,
+  type AdminPermission,
+  type AuthorizedAdminRecord,
+  isValidRole,
+  getRolePermissions,
+  SUPERADMIN_EMAIL,
+} from './adminRoles';
 
 /**
  * Dedicated Firestore database ID used by Best Creative Hub.
@@ -127,5 +135,131 @@ export async function verifyAuthToken(
     email: decodedToken.email,
     token: decodedToken,
   };
+}
+
+export interface VerifiedAdmin {
+  authUser: AuthenticatedUser;
+  adminRecord: AuthorizedAdminRecord;
+  role: AdminRole;
+  permissions: readonly AdminPermission[];
+}
+
+/**
+ * Authoritatively verifies that the caller has admin privileges and optionally
+ * possesses the required granular permission.
+ *
+ * Enforces:
+ * 1. Valid Firebase Auth ID token (with checkRevoked = true by default).
+ * 2. Authoritative lookup in 'authorized_admins/{email}'.
+ * 3. Status must be 'active'. Explicitly rejects 'suspended', 'revoked', and 'invited' states.
+ * 4. Linked UID verification: if admin record has a linkedUid, it MUST match authUser.uid.
+ * 5. Role is validated against trusted server-side definitions.
+ * 6. Granular permission is verified against the server-side role permission matrix.
+ *
+ * NEVER trusts client-supplied roles, permissions, or users collection role overrides.
+ */
+export async function verifyAdminPermission(
+  input: Request | NextRequest | Headers | string,
+  requiredPermission?: AdminPermission,
+  checkRevoked: boolean = true
+): Promise<VerifiedAdmin> {
+  const authUser = await verifyAuthToken(input, checkRevoked);
+  const userEmail = authUser.email?.toLowerCase().trim();
+
+  if (!userEmail) {
+    const error: any = new Error('Unauthorized: Authenticated account has no associated email address.');
+    error.code = 'UNAUTHORIZED';
+    error.status = 401;
+    throw error;
+  }
+
+  const db = getAdminFirestore();
+  const adminDoc = await db.collection('authorized_admins').doc(userEmail).get();
+
+  if (!adminDoc.exists) {
+    const error: any = new Error('Forbidden: Account is not recognized as an authorized administrator.');
+    error.code = 'FORBIDDEN';
+    error.status = 403;
+    throw error;
+  }
+
+  const data = adminDoc.data() as AuthorizedAdminRecord;
+
+  // 1. Status checks
+  if (data.status === 'revoked') {
+    const error: any = new Error('Forbidden: Administrator account has been revoked.');
+    error.code = 'ACCOUNT_REVOKED';
+    error.status = 403;
+    throw error;
+  }
+
+  if (data.status === 'suspended') {
+    const error: any = new Error('Forbidden: Administrator account is currently suspended.');
+    error.code = 'ACCOUNT_SUSPENDED';
+    error.status = 403;
+    throw error;
+  }
+
+  if (data.status === 'invited') {
+    const error: any = new Error('Forbidden: Administrator invitation is pending activation.');
+    error.code = 'INVITATION_PENDING';
+    error.status = 403;
+    throw error;
+  }
+
+  if (data.status !== 'active') {
+    const error: any = new Error(`Forbidden: Administrator account status is '${data.status}'.`);
+    error.code = 'ACCOUNT_INACTIVE';
+    error.status = 403;
+    throw error;
+  }
+
+  // 2. UID collision & identity binding check
+  if (data.linkedUid && data.linkedUid !== authUser.uid) {
+    const error: any = new Error('Forbidden: Account identity mismatch. This email is linked to a different Firebase UID.');
+    error.code = 'UID_MISMATCH';
+    error.status = 403;
+    throw error;
+  }
+
+  // 3. Server-side role resolution
+  const role = data.role;
+  if (!isValidRole(role)) {
+    const error: any = new Error(`Forbidden: Unknown or invalid administrator role '${role}'.`);
+    error.code = 'INVALID_ROLE';
+    error.status = 403;
+    throw error;
+  }
+
+  const permissions = getRolePermissions(role);
+
+  // 4. Granular permission enforcement
+  if (requiredPermission && !permissions.includes(requiredPermission)) {
+    const error: any = new Error(`Forbidden: Insufficient privileges. Required permission: '${requiredPermission}'.`);
+    error.code = 'INSUFFICIENT_PERMISSIONS';
+    error.status = 403;
+    throw error;
+  }
+
+  return {
+    authUser,
+    adminRecord: data,
+    role,
+    permissions,
+  };
+}
+
+/**
+ * Verifies that the caller has active admin privileges in the authoritative 'authorized_admins'
+ * collection, with token revocation checking enabled.
+ *
+ * Rejects unauthenticated callers with 401 and non-admin or unauthorized callers with 403.
+ */
+export async function verifyAdminUser(
+  input: Request | NextRequest | Headers | string,
+  checkRevoked: boolean = true
+): Promise<AuthenticatedUser> {
+  const verified = await verifyAdminPermission(input, undefined, checkRevoked);
+  return verified.authUser;
 }
 

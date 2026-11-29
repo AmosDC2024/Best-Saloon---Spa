@@ -94,29 +94,51 @@ export default function AdminDashboard() {
   }, []);
 
   const updateBookingStatus = async (id: string, status: string, booking?: Booking) => {
+    // Cancellation uses the server-side endpoint to atomically release the slot
+    if (status === 'cancelled') {
+      await cancelBookingViaServer(id);
+      return;
+    }
+
+    // All other permitted status transitions (confirmed, completed) go through
+    // the server-side /api/booking/update-status endpoint, which enforces
+    // manage:bookings permission and prevents any client-side financial field tampering.
     try {
-      // Cancellation uses the server-side endpoint to atomically release the slot
-      if (status === 'cancelled') {
-        await cancelBookingViaServer(id);
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        toast.error('You must be logged in to perform this action.');
         return;
       }
 
-      const updates: any = { status };
-      
-      // Clear reschedule flags if confirmed
-      if (status === 'confirmed') {
-        updates.rescheduleAccepted = false;
-        updates.rescheduleDeclined = false;
+      const idToken = await currentUser.getIdToken();
+      const response = await fetch('/api/booking/update-status', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ bookingId: id, status }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        console.error('Update status API error:', data);
+        toast.error(data.error || 'Failed to update booking status.');
+        return;
       }
 
-      await updateDoc(doc(db, 'bookings', id), updates);
-      
-      // If confirming, send email
+      toast.success(data.message || `Booking ${status}.`);
+
+      // If confirming, also dispatch the confirmation email
       if (status === 'confirmed' && booking) {
         try {
-          const response = await fetch('/api/send-confirmation', {
+          const emailResponse = await fetch('/api/send-confirmation', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
             body: JSON.stringify({
               userName: booking.userName,
               userEmail: booking.userEmail,
@@ -126,19 +148,20 @@ export default function AdminDashboard() {
               time: booking.time,
             }),
           });
-          
-          if (!response.ok) {
-            const errorData = await response.json();
-            console.error('Email API failed:', errorData);
-            toast.error(`Booking confirmed in database, but email failed: ${errorData.error || 'Unknown error'}`);
+
+          if (!emailResponse.ok) {
+            const emailError = await emailResponse.json();
+            console.error('Confirmation email API failed:', emailError);
+            toast.error(`Booking confirmed, but confirmation email failed: ${emailError.error || 'Unknown error'}`);
           }
         } catch (emailError) {
           console.error('Failed to send confirmation email:', emailError);
-          toast.error('Booking confirmed in database, but could not reach email server.');
+          toast.error('Booking confirmed, but could not reach the email server.');
         }
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `bookings/${id}`);
+      console.error('Failed to update booking status:', error);
+      toast.error('Could not update booking status. Please try again.');
     }
   };
 
@@ -201,9 +224,16 @@ export default function AdminDashboard() {
 
       // 2. Send Reschedule Email
       try {
+        const currentUser = auth.currentUser;
+        const idToken = currentUser ? await currentUser.getIdToken() : null;
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (idToken) {
+          headers['Authorization'] = `Bearer ${idToken}`;
+        }
+
         await fetch('/api/send-reschedule', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             userName: rescheduleModal.booking.userName,
             userEmail: rescheduleModal.booking.userEmail,
@@ -368,9 +398,13 @@ export default function AdminDashboard() {
               onClick={async () => {
                 if (!auth.currentUser?.email) return;
                 try {
+                  const idToken = await auth.currentUser.getIdToken();
                   const res = await fetch('/api/send-test-link', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${idToken}`,
+                    },
                     body: JSON.stringify({ email: auth.currentUser.email }),
                   });
                   if (res.ok) toast.success('Testing link sent to your email!');

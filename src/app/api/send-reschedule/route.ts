@@ -1,9 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getEmailTransporter, sendEmail, FROM_BOOKINGS } from '@/lib/email';
+import { verifyAdminPermission } from '@/lib/firebaseAdmin';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
+  // 1. Authenticate and authorize admin caller with granular permission & token revocation check
+  try {
+    await verifyAdminPermission(req, 'send:reschedule', true);
+  } catch (authError: any) {
+    return NextResponse.json(
+      {
+        error: authError.message || 'Admin authentication required to dispatch reschedule email.',
+        code: authError.code || 'UNAUTHORIZED',
+      },
+      { status: authError.status || 401 }
+    );
+  }
+
   try {
     const { userName, userEmail, serviceName, originalDate, originalTime, suggestedDate, suggestedTime, message } = await req.json();
     const mailer = getEmailTransporter();

@@ -8,4 +8,5 @@ coverage/
 !.env.example
 .next/
 *.tsbuildinfo
-
+# Firebase service account credentials
+*-firebase-adminsdk-*.json

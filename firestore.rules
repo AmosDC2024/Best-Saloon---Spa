@@ -2,7 +2,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     // ===============================================================
-    // Helper Functions
+    // Authentication & Core Helpers
     // ===============================================================
     function isAuthenticated() {
       return request.auth != null;
@@ -12,17 +12,75 @@ service cloud.firestore {
       return isAuthenticated() && request.auth.uid == userId;
     }
 
-    function isAdmin() {
-      return isAuthenticated() && (
-        // 1. Check role in users collection
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin') ||
-        // 2. Check authorized_admins collection
-        (request.auth.token.email != null && 
-         exists(/databases/$(database)/documents/authorized_admins/$(request.auth.token.email.lower()))) ||
-        // 3. Hardcoded primary admin
-        (request.auth.token.email == "osiamijnr@gmail.com")
-      );
+    // Authoritative lookup in authorized_admins
+    function getAdminData() {
+      return get(/databases/$(database)/documents/authorized_admins/$(request.auth.token.email.lower())).data;
+    }
+
+    // Administrator Identity Verification:
+    // - Existing authorized_admins record
+    // - status === 'active'
+    // - linkedUid is a non-empty string and exactly matches request.auth.uid
+    // - Zero fallback to users.role
+    function isActiveAdmin() {
+      return isAuthenticated() &&
+        request.auth.token.email != null &&
+        exists(/databases/$(database)/documents/authorized_admins/$(request.auth.token.email.lower())) &&
+        getAdminData().status == 'active' &&
+        getAdminData().linkedUid is string &&
+        getAdminData().linkedUid.size() > 0 &&
+        getAdminData().linkedUid == request.auth.uid;
+    }
+
+    function getAdminRole() {
+      return getAdminData().role;
+    }
+
+    // Role-based permission helpers aligned with Phase 2 matrix
+    function canManageBookings() {
+      return isActiveAdmin() && getAdminRole() in [
+        'superadmin', 'business_admin', 'full_admin', 'booking_manager'
+      ];
+    }
+
+    function canCheckinBookings() {
+      return isActiveAdmin() && getAdminRole() in [
+        'superadmin', 'business_admin', 'full_admin', 'booking_manager', 'receptionist'
+      ];
+    }
+
+    function canViewBookings() {
+      return isActiveAdmin() && getAdminRole() in [
+        'superadmin', 'business_admin', 'full_admin', 'booking_manager', 'receptionist'
+      ];
+    }
+
+    function canViewCustomers() {
+      return isActiveAdmin() && getAdminRole() in [
+        'superadmin', 'business_admin', 'full_admin', 'booking_manager', 'receptionist'
+      ];
+    }
+
+    function canManageServices() {
+      return isActiveAdmin() && getAdminRole() in [
+        'superadmin', 'business_admin', 'full_admin', 'content_manager'
+      ];
+    }
+
+    function canManageGallery() {
+      return isActiveAdmin() && getAdminRole() in [
+        'superadmin', 'business_admin', 'full_admin', 'content_manager'
+      ];
+    }
+
+    function canViewAuditLogs() {
+      return isActiveAdmin() && getAdminRole() in [
+        'superadmin', 'business_admin', 'full_admin'
+      ];
+    }
+
+    function isSuperOrBusinessAdmin() {
+      return isActiveAdmin() && getAdminRole() in ['superadmin', 'business_admin'];
     }
 
     function isValidEmail(email) {
@@ -30,12 +88,11 @@ service cloud.firestore {
     }
 
     function isValidPhone(phone) {
-      // More lenient phone validation
       return phone is string && phone.size() >= 10 && phone.size() <= 20;
     }
 
     // ===============================================================
-    // Domain Validators
+    // Domain Validators & Field Protections
     // ===============================================================
     function isValidUser(data) {
       return data.uid is string && 
@@ -45,69 +102,116 @@ service cloud.firestore {
              (!('phoneNumber' in data) || isValidPhone(data.phoneNumber));
     }
 
-    function isValidBooking(data) {
-      return data.userId is string && 
-             data.userName is string && data.userName.size() < 100 &&
-             data.serviceName is string && data.serviceName.size() < 100 &&
-             data.category is string && data.category.size() < 50 &&
-             data.date is string &&
-             data.time is string &&
-             data.status in ['pending', 'confirmed', 'cancelled', 'completed', 'rescheduled'];
-    }
-
     function isValidContact(data) {
       return data.name is string && data.name.size() > 0 && data.name.size() < 100 &&
              data.email is string && isValidEmail(data.email) &&
              data.message is string && data.message.size() > 0 && data.message.size() < 2000;
     }
 
-    // ===============================================================
-    // Rules
-    // ===============================================================
-
-    match /users/{userId} {
-      allow read: if isOwner(userId) || isAdmin();
-      allow create: if isOwner(userId) && isValidUser(request.resource.data) && request.resource.data.role == 'client';
-      allow update: if (isOwner(userId) && isValidUser(request.resource.data) && request.resource.data.role == resource.data.role) || isAdmin();
-      allow delete: if isAdmin();
+    // Protects financial amounts, payment references, payment status, and verification fields
+    function isBookingFinancialUntouched() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      return !affected.hasAny([
+        'depositPaidNaira',
+        'balanceDueNaira',
+        'totalPriceNaira',
+        'paymentReference',
+        'paymentStatus',
+        'paystackTransactionId',
+        'paidAt',
+        'paymentMethod',
+        'commitmentFeePercentage',
+        'commitmentPercentage',
+        'paidAmountKobo',
+        'paymentChannel',
+        'latePaymentConflict',
+        'userId',
+        'createdAt'
+      ]);
     }
 
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Authorized Administrators (Roster Management)
     match /authorized_admins/{email} {
-      // Allow any authenticated user to check if they are an admin (needed for initial load)
-      allow read: if isAuthenticated() && (request.auth.token.email.lower() == email.lower() || isAdmin());
-      allow write: if isAdmin();
+      // Allow authenticated callers to check their own admin status, or permit auditing roles to view the full roster
+      allow read: if isAuthenticated() && (
+        request.auth.token.email.lower() == email.lower() || canViewAuditLogs()
+      );
+      // Deny all direct client writes. Roster management must occur strictly through server-side /api/admin/manage-roles.
+      allow write: if false;
     }
 
+    // 2. Administrator Audit Logs
+    match /admin_audit_logs/{logId} {
+      // Readable exclusively by Superadmin, Business Admin, and Full Admin
+      allow read: if canViewAuditLogs();
+      // Writes are strictly server-only via Admin SDK
+      allow write: if false;
+    }
+
+    // 3. User Profiles & Customer Data
+    match /users/{userId} {
+      allow read: if isOwner(userId) || canViewCustomers();
+      // Customers can create only their own profile with role: 'client'
+      allow create: if isOwner(userId) && isValidUser(request.resource.data) && request.resource.data.role == 'client';
+      // Customers cannot alter their role or administrative fields
+      allow update: if isOwner(userId) && isValidUser(request.resource.data) && request.resource.data.role == resource.data.role;
+      // User deletion restricted to business and super administrators
+      allow delete: if isSuperOrBusinessAdmin();
+    }
+
+    // 4. Bookings & Appointments
+    match /bookings/{bookingId} {
+      // Customers read their own bookings; booking and reception staff read appointments
+      allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || canViewBookings());
+      // Direct client creation is denied (appointments are created server-side upon verified Paystack payment)
+      allow create: if false;
+      // Updates: Financial fields are strictly immutable to clients.
+      // - Booking Managers, Full Admins, Business Admin, Superadmin can update non-financial booking details.
+      // - Receptionists can ONLY update the 'status' field to 'confirmed' or 'completed' (for checking in guests).
+      allow update: if isBookingFinancialUntouched() && (
+        canManageBookings() ||
+        (canCheckinBookings() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) && request.resource.data.status in ['confirmed', 'completed'])
+      );
+      // Booking deletion restricted to staff with manage:bookings
+      allow delete: if canManageBookings();
+    }
+
+    // 5. Temporary Reservation Locks & Payments (Server-Only Collections)
+    match /slots/{slotId} {
+      allow read, write: if false;
+    }
+
+    match /payments/{paymentId} {
+      allow read, write: if false;
+    }
+
+    // 6. Catalogue Services
     match /services/{serviceId} {
       allow read: if true;
-      allow write: if isAdmin();
+      allow write: if canManageServices();
     }
 
-    match /bookings/{bookingId} {
-      allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
-      // Direct client booking creation is disallowed to prevent unpaid bookings.
-      // Legitimate customer bookings are created exclusively by the secure server-side Paystack payment processor.
-      allow create: if isAdmin();
-      // Direct client updates are disallowed to protect booking dates, times, statuses, and payment fields.
-      // Customers manage rescheduling and cancellations exclusively through verified server-side endpoints.
-      allow update: if isAdmin();
-      allow delete: if isAdmin();
-    }
-
+    // 7. Gallery Styles
     match /gallery/{styleId} {
       allow read: if true;
-      allow write: if isAdmin();
+      allow write: if canManageGallery();
     }
 
+    // 8. Contact Inquiries
     match /contacts/{contactId} {
-      allow read: if isAdmin();
+      allow read: if canViewCustomers();
       allow create: if isValidContact(request.resource.data);
-      allow update, delete: if isAdmin();
+      allow update, delete: if canManageBookings();
     }
-    
+
+    // 9. Admin Settings
     match /admin_settings/{settingId} {
       allow read: if true;
-      allow write: if isAdmin();
+      allow write: if isSuperOrBusinessAdmin();
     }
   }
 }

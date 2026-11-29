@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminFirestore, verifyAuthToken } from '@/lib/firebaseAdmin';
+import { getAdminFirestore, verifyAuthToken, verifyAdminPermission } from '@/lib/firebaseAdmin';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,7 +17,9 @@ interface RescheduleRequestBody {
  * Secure server-side appointment reschedule endpoint.
  *
  * Atomically:
- * 1. Verifies customer identity and booking ownership (or admin privileges).
+ * 1. Verifies caller identity:
+ *    - Customers are authorized to manage their own appointments (booking.userId === authUser.uid).
+ *    - Administrative callers MUST have the 'manage:bookings' permission via verifyAdminPermission(req, 'manage:bookings', true).
  * 2. On 'accept':
  *    - Validates suggested new date and time.
  *    - Verifies the new slot is available in both 'bookings' and 'slots'.
@@ -30,10 +32,10 @@ interface RescheduleRequestBody {
  *    - Preserves payment record and history.
  */
 export async function POST(req: NextRequest) {
-  // 1. Authenticate user
+  // 1. Authenticate caller using Firebase Auth ID token
   let authUser;
   try {
-    authUser = await verifyAuthToken(req);
+    authUser = await verifyAuthToken(req, false);
   } catch (authError: any) {
     return NextResponse.json(
       { error: authError.message || 'Authentication required.', code: 'UNAUTHORIZED' },
@@ -62,16 +64,14 @@ export async function POST(req: NextRequest) {
 
   const db = getAdminFirestore();
 
-  // Determine if caller is an admin
-  const userEmail = authUser.email?.toLowerCase() || '';
-  const usersDoc = await db.collection('users').doc(authUser.uid).get();
-  const isAdminRole = usersDoc.exists && usersDoc.data()?.role === 'admin';
-  const adminEmailDoc = userEmail
-    ? await db.collection('authorized_admins').doc(userEmail).get()
-    : null;
-  const isAuthorizedAdmin = adminEmailDoc?.exists ?? false;
-  const isHardcodedAdmin = userEmail === 'osiamijnr@gmail.com';
-  const isAdmin = isAdminRole || isAuthorizedAdmin || isHardcodedAdmin;
+  // 3. Check if caller possesses administrative 'manage:bookings' privileges
+  let isBookingAdmin = false;
+  try {
+    await verifyAdminPermission(req, 'manage:bookings', true);
+    isBookingAdmin = true;
+  } catch {
+    isBookingAdmin = false;
+  }
 
   try {
     const result = await db.runTransaction(async (transaction) => {
@@ -87,8 +87,8 @@ export async function POST(req: NextRequest) {
 
       const bookingData = bookingSnap.data()!;
 
-      // Enforce ownership: only the customer who booked or an admin can act
-      if (bookingData.userId !== authUser.uid && !isAdmin) {
+      // Enforce ownership: only the customer who booked or an admin with 'manage:bookings' can act
+      if (bookingData.userId !== authUser.uid && !isBookingAdmin) {
         throw Object.assign(
           new Error('You do not have permission to modify this appointment.'),
           { code: 'FORBIDDEN', httpStatus: 403 }

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAdminFirestore, verifyAuthToken } from '@/lib/firebaseAdmin';
+import { getAdminFirestore, verifyAdminPermission } from '@/lib/firebaseAdmin';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,17 +20,19 @@ function getSlotId(date: string, time: string): string {
  * 2. Releases the associated slot (only if it belongs to this booking).
  *
  * Accepts: POST { bookingId }
- * Auth: Firebase ID token (admin only for now — matches existing admin flow).
+ * Auth: Verified administrator with 'manage:bookings' permission (with revoked-token checking).
  */
 export async function POST(req: NextRequest) {
-  // 1. Authenticate — only admins may cancel bookings
-  let authUser;
+  // 1. Authenticate and authorize admin with 'manage:bookings' permission
   try {
-    authUser = await verifyAuthToken(req);
+    await verifyAdminPermission(req, 'manage:bookings', true);
   } catch (authError: any) {
     return NextResponse.json(
-      { error: authError.message || 'Authentication required.', code: 'UNAUTHORIZED' },
-      { status: 401 }
+      {
+        error: authError.message || 'Administrator permission (manage:bookings) required to cancel appointments.',
+        code: authError.code || 'UNAUTHORIZED',
+      },
+      { status: authError.status || 401 }
     );
   }
 
@@ -55,27 +57,14 @@ export async function POST(req: NextRequest) {
 
   const db = getAdminFirestore();
 
-  // 3. Verify admin status — check authorized_admins or hardcoded email
-  const userEmail = authUser.email?.toLowerCase() || '';
-  const usersDoc = await db.collection('users').doc(authUser.uid).get();
-  const isAdminRole = usersDoc.exists && usersDoc.data()?.role === 'admin';
-  const adminEmailDoc = userEmail
-    ? await db.collection('authorized_admins').doc(userEmail).get()
-    : null;
-  const isAuthorizedAdmin = adminEmailDoc?.exists ?? false;
-  const isHardcodedAdmin = userEmail === 'osiamijnr@gmail.com';
-
-  if (!isAdminRole && !isAuthorizedAdmin && !isHardcodedAdmin) {
-    return NextResponse.json(
-      { error: 'Only admins can cancel bookings through this endpoint.', code: 'FORBIDDEN' },
-      { status: 403 }
-    );
-  }
-
-  // 4. Atomic transaction: cancel booking + release slot
+  // 3. Atomic transaction: cancel booking + release slot
+  // IMPORTANT: All reads must precede all writes in a Firestore transaction.
+  // Pattern: read bookingRef → read slotRef (if applicable) → write bookingRef → write/delete slotRef.
   try {
     const result = await db.runTransaction(async (transaction) => {
       const bookingRef = db.collection('bookings').doc(bookingId);
+
+      // ── READ PHASE ──────────────────────────────────────────────────────────
       const bookingSnap = await transaction.get(bookingRef);
 
       if (!bookingSnap.exists) {
@@ -87,43 +76,46 @@ export async function POST(req: NextRequest) {
 
       const bookingData = bookingSnap.data()!;
 
-      // Already cancelled — idempotent
+      // Already cancelled — idempotent; return early before any reads/writes
       if (bookingData.status === 'cancelled') {
         return { alreadyCancelled: true, slotReleased: false };
       }
 
-      // Cancel the booking
-      const updates: Record<string, any> = {
-        status: 'cancelled',
-        rescheduleAccepted: false,
-        rescheduleDeclined: false,
-      };
-      transaction.update(bookingRef, updates);
+      // Determine the associated slot reference now (before any writes)
+      const date = bookingData.date as string | undefined;
+      const time = bookingData.time as string | undefined;
 
-      // Release the associated slot if it belongs to this booking/user
-      let slotReleased = false;
-      const date = bookingData.date;
-      const time = bookingData.time;
+      let slotRef: FirebaseFirestore.DocumentReference | null = null;
+      let slotSnap: FirebaseFirestore.DocumentSnapshot | null = null;
+      let slotBelongsToBooking = false;
 
       if (date && time) {
         const slotId = getSlotId(date, time);
-        const slotRef = db.collection('slots').doc(slotId);
-        const slotSnap = await transaction.get(slotRef);
+        slotRef = db.collection('slots').doc(slotId);
+        slotSnap = await transaction.get(slotRef);
 
         if (slotSnap.exists) {
           const slotData = slotSnap.data()!;
-          // Only release the slot if it belongs to the same user/booking.
-          // Check by userId match or paymentReference match.
-          const slotBelongsToBooking =
+          slotBelongsToBooking =
             slotData.userId === bookingData.userId ||
-            (bookingData.paymentReference &&
+            (!!bookingData.paymentReference &&
               slotData.paystackReference === bookingData.paymentReference);
-
-          if (slotBelongsToBooking) {
-            transaction.delete(slotRef);
-            slotReleased = true;
-          }
         }
+      }
+
+      // ── WRITE PHASE ─────────────────────────────────────────────────────────
+      // Update booking status to cancelled
+      transaction.update(bookingRef, {
+        status: 'cancelled',
+        rescheduleAccepted: false,
+        rescheduleDeclined: false,
+      });
+
+      // Release the associated slot only if it belongs to this booking/user
+      let slotReleased = false;
+      if (slotRef && slotSnap?.exists && slotBelongsToBooking) {
+        transaction.delete(slotRef);
+        slotReleased = true;
       }
 
       return { alreadyCancelled: false, slotReleased };

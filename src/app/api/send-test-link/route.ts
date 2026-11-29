@@ -1,9 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getEmailTransporter, sendEmail, FROM_ADMIN, APP_URL } from '@/lib/email';
+import { verifyAdminPermission } from '@/lib/firebaseAdmin';
 
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
+  // 1. Authenticate and authorize admin caller with 'send:test_link' permission and token revocation check
+  try {
+    await verifyAdminPermission(req, 'send:test_link', true);
+  } catch (authError: any) {
+    return NextResponse.json(
+      {
+        error: authError.message || 'Administrative permission (send:test_link) required to dispatch test link.',
+        code: authError.code || 'UNAUTHORIZED',
+      },
+      { status: authError.status || 401 }
+    );
+  }
+
   try {
     const { email } = await req.json();
     const mailer = getEmailTransporter();
