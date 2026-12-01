@@ -37,7 +37,12 @@ export const getEmailTransporter = (): Transporter | null => {
 
 // Administrative and application routing
 export const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'admin@bestcreativehub.com';
-export const APP_URL = process.env.APP_URL || 'https://bestcreativehub.com';
+// Fall back to the verified Netlify URL until the custom domain (https://bestcreativehub.com) is active.
+export const APP_URL = (
+  process.env.APP_URL ||
+  process.env.NEXT_PUBLIC_APP_URL ||
+  'https://best-saloon.netlify.app'
+).replace(/\/+$/, '');
 
 // Sender Aliases on Namecheap Private Email (authenticated via admin@bestcreativehub.com)
 export const FROM_BOOKINGS = process.env.SMTP_FROM_BOOKINGS || 'Best Creative Hub Bookings <bookings@bestcreativehub.com>';

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getAdminFirestore, verifyAuthToken } from '@/lib/firebaseAdmin';
 import { getServiceFromCatalogue, calculateCommitmentFee } from '@/lib/servicesCatalogue';
+import { APP_URL } from '@/lib/email';
 
 export const dynamic = 'force-dynamic';
 
@@ -188,8 +189,7 @@ export async function POST(req: NextRequest) {
   }
 
   // 8. Initialize transaction with Paystack API
-  const appUrl = (process.env.APP_URL || 'https://best-saloon.netlify.app').replace(/\/+$/, '');
-  const callbackUrl = `${appUrl}/salon?booking_status=verifying&reference=${reference}`;
+  const callbackUrl = `${APP_URL}/salon?booking_status=verifying&reference=${reference}`;
 
   const paystackPayload = {
     email: customerEmail,

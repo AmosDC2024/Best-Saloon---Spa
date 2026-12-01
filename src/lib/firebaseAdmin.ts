@@ -152,7 +152,7 @@ export interface VerifiedAdmin {
  * 1. Valid Firebase Auth ID token (with checkRevoked = true by default).
  * 2. Authoritative lookup in 'authorized_admins/{email}'.
  * 3. Status must be 'active'. Explicitly rejects 'suspended', 'revoked', and 'invited' states.
- * 4. Linked UID verification: if admin record has a linkedUid, it MUST match authUser.uid.
+ * 4. Linked UID verification: active admin record MUST have a non-empty linkedUid matching authUser.uid.
  * 5. Role is validated against trusted server-side definitions.
  * 6. Granular permission is verified against the server-side role permission matrix.
  *
@@ -214,8 +214,15 @@ export async function verifyAdminPermission(
     throw error;
   }
 
-  // 2. UID collision & identity binding check
-  if (data.linkedUid && data.linkedUid !== authUser.uid) {
+  // 2. Strict UID binding check: active admin records must have a non-empty linkedUid matching authUser.uid
+  if (typeof data.linkedUid !== 'string' || data.linkedUid.trim().length === 0) {
+    const error: any = new Error('Forbidden: Administrator record does not have a linked Firebase UID.');
+    error.code = 'UID_NOT_LINKED';
+    error.status = 403;
+    throw error;
+  }
+
+  if (data.linkedUid !== authUser.uid) {
     const error: any = new Error('Forbidden: Account identity mismatch. This email is linked to a different Firebase UID.');
     error.code = 'UID_MISMATCH';
     error.status = 403;

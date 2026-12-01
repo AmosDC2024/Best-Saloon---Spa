@@ -136,13 +136,24 @@ service cloud.firestore {
 
     // 1. Authorized Administrators (Roster Management)
     match /authorized_admins/{email} {
-      // Allow authenticated callers to check their own admin status, or permit auditing roles to view the full roster
-      allow read: if isAuthenticated() && (
-        request.auth.token.email.lower() == email.lower() || canViewAuditLogs()
-      );
-      // Deny all direct client writes. Roster management must occur strictly through server-side /api/admin/manage-roles.
-      allow write: if false;
-    }
+  // Allow authenticated callers to check their own admin status, or permit auditing roles to view the full roster
+  allow read: if isAuthenticated() && (
+    (
+      'email' in request.auth.token &&
+      request.auth.token.email is string &&
+      request.auth.token.email.lower() == email.lower()
+    )
+    || (
+      'linkedUid' in resource.data &&
+      resource.data.linkedUid is string &&
+      resource.data.linkedUid == request.auth.uid
+    )
+    || canViewAuditLogs()
+  );
+  // Deny all direct client writes. Roster management must occur strictly through server-side /api/admin/manage-roles.
+  allow write: if false;
+}
+
 
     // 2. Administrator Audit Logs
     match /admin_audit_logs/{logId} {
